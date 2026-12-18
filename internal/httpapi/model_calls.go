@@ -19,6 +19,8 @@ const modelQueryTimeout = 15 * time.Second
 
 func modelQueryError(ctx context.Context, err error) (int, string) {
 	switch {
+	case errors.Is(err, query.ErrContentAccess):
+		return http.StatusForbidden, "captured content requires " + auth.QueryContentScope
 	case errors.Is(err, storage.ErrInvalid):
 		return http.StatusBadRequest, err.Error()
 	case errors.Is(err, query.ErrQueryBudget):
@@ -31,26 +33,29 @@ func modelQueryError(ctx context.Context, err error) (int, string) {
 	}
 }
 
-func (a *API) queryProject(w http.ResponseWriter, r *http.Request) (storage.Project, bool) {
+func (a *API) queryProject(w http.ResponseWriter, r *http.Request) (query.ModelAccess, bool) {
 	if scope, ok := a.Access.Query(r, false); ok {
-		return a.scopedProject(w, r, scope)
+		p, ok := a.scopedProject(w, r, scope)
+		return query.ModelAccess{ProjectID: p.ID, Content: true}, ok
 	}
 	project := chi.URLParam(r, "project")
-	if _, ok := a.queryOAuthSubject(w, r, project); !ok {
-		return storage.Project{}, false
+	grant, ok := a.queryOAuthGrant(w, r, project)
+	if !ok {
+		return query.ModelAccess{}, false
 	}
-	return a.oauthProject(w, r, project)
+	p, ok := a.oauthProject(w, r, project)
+	return query.ModelAccess{ProjectID: p.ID, Content: grant.Content}, ok
 }
 
-func (a *API) queryOAuthSubject(w http.ResponseWriter, r *http.Request, project string) (string, bool) {
+func (a *API) queryOAuthGrant(w http.ResponseWriter, r *http.Request, project string) (auth.QueryGrant, bool) {
 	metadata, metadataURL, enabled := a.Access.QueryResource(project)
 	if !enabled {
 		failure(w, http.StatusUnauthorized, "login or read credential required")
-		return "", false
+		return auth.QueryGrant{}, false
 	}
-	subject, status := a.Access.CheckQueryOAuth(r, metadata.Resource)
+	grant, status := a.Access.CheckQueryOAuth(r, metadata.Resource)
 	if status == http.StatusOK {
-		return subject, true
+		return grant, true
 	}
 	challenge := fmt.Sprintf("Bearer resource_metadata=%q, scope=%q", metadataURL, auth.QueryReadScope)
 	message := "OAuth access token or project read credential required"
@@ -62,7 +67,7 @@ func (a *API) queryOAuthSubject(w http.ResponseWriter, r *http.Request, project 
 	}
 	w.Header().Set("WWW-Authenticate", challenge)
 	failure(w, status, message)
-	return "", false
+	return auth.QueryGrant{}, false
 }
 
 func (a *API) oauthProject(w http.ResponseWriter, r *http.Request, slug string) (storage.Project, bool) {
@@ -89,8 +94,17 @@ func (a *API) queryResourceMetadata(w http.ResponseWriter, r *http.Request) {
 	respond(w, http.StatusOK, metadata)
 }
 
+func (a *API) modelFailure(ctx context.Context, w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, query.ErrContentAccess) {
+		_, metadataURL, _ := a.Access.QueryResource(chi.URLParam(r, "project"))
+		w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer resource_metadata=%q, scope="%s %s", error="insufficient_scope"`, metadataURL, auth.QueryReadScope, auth.QueryContentScope))
+	}
+	status, message := modelQueryError(ctx, err)
+	failure(w, status, message)
+}
+
 func (a *API) modelQuery(w http.ResponseWriter, r *http.Request) {
-	p, ok := a.queryProject(w, r)
+	access, ok := a.queryProject(w, r)
 	if !ok {
 		return
 	}
@@ -100,17 +114,16 @@ func (a *API) modelQuery(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), modelQueryTimeout)
 	defer cancel()
-	result, err := input.Run(ctx, a.Store, p.ID, 200, 0)
+	result, err := input.Run(ctx, a.Store, access, 200, 0)
 	if err != nil {
-		status, message := modelQueryError(ctx, err)
-		failure(w, status, message)
+		a.modelFailure(ctx, w, r, err)
 		return
 	}
 	respond(w, http.StatusOK, result)
 }
 
 func (a *API) modelExport(w http.ResponseWriter, r *http.Request) {
-	p, ok := a.queryProject(w, r)
+	access, ok := a.queryProject(w, r)
 	if !ok {
 		return
 	}
@@ -142,18 +155,18 @@ func (a *API) modelExport(w http.ResponseWriter, r *http.Request) {
 		writeFailed = err != nil
 		return err
 	}
-	next, err := input.Export(ctx, a.Store, p.ID, func(row any) error {
+	next, err := input.Export(ctx, a.Store, access, func(row any) error {
 		return write(record{Type: "row", Row: row})
 	})
 	if writeFailed || r.Context().Err() != nil {
 		return
 	}
 	if err != nil {
-		status, message := modelQueryError(ctx, err)
 		if !started {
-			failure(w, status, message)
+			a.modelFailure(ctx, w, r, err)
 			return
 		}
+		_, message := modelQueryError(ctx, err)
 		_ = write(record{Type: "error", Error: message})
 		return
 	}

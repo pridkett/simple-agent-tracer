@@ -183,10 +183,14 @@ func sqlComparison(q *ModelQuery, comparison *sqlparser.ComparisonExpr) error {
 				return nil
 			}
 		}
-	case "has_output":
-		if yes, ok := comparison.Right.(sqlparser.BoolVal); ok && comparison.Operator == "=" && f.HasOutput == nil {
+	case "has_input", "has_output":
+		flag := &f.HasOutput
+		if column == "has_input" {
+			flag = &f.HasInput
+		}
+		if yes, ok := comparison.Right.(sqlparser.BoolVal); ok && comparison.Operator == "=" && *flag == nil {
 			b := bool(yes)
-			f.HasOutput = &b
+			*flag = &b
 			return nil
 		}
 	default:

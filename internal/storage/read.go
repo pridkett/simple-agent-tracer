@@ -208,7 +208,7 @@ func (s *Store) SpanParents(ctx context.Context, project string, window []SpanRo
 		return nil, nil
 	}
 	q := spanRowSelect + " AND (m.trace,m.id) IN (VALUES " + strings.Join(pairs, ",") + ")"
-	return s.readSpanRows(ctx, q, args)
+	return s.readSpanRows(ctx, q, args, 0)
 }
 
 func (s *Store) SpanRows(ctx context.Context, project, kind, id, turn, span string, after *Position, limit int) ([]SpanRow, error) {
@@ -260,7 +260,25 @@ func (s *Store) FocusedSpanRows(ctx context.Context, project, kind, id, turn, tr
 	return append(append(before, target[0]), after...), nil
 }
 
+// TracePage stops reading large payloads as soon as a page fills. Always
+// include the first span so that a single large capture cannot stall paging.
+func (s *Store) TracePage(ctx context.Context, project, trace string, after *Position, limit, maxBytes int) ([]SpanRow, *Position, error) {
+	rows, err := s.spanRows(ctx, project, "traces", trace, "", spanSelection{cursor: after, limit: limit + 1, maxBytes: maxBytes})
+	if err != nil {
+		return nil, nil, err
+	}
+	size := 0
+	for i, row := range rows {
+		size += len(row.Data)
+		if i > 0 && (i == limit || size > maxBytes) {
+			return rows[:i], &rows[i-1].Position, nil
+		}
+	}
+	return rows, nil, nil
+}
+
 type spanSelection struct {
+	maxBytes           int
 	trace, span        string
 	cursor             *Position
 	limit              int
@@ -301,16 +319,17 @@ func (s *Store) spanRows(ctx context.Context, project, kind, id, turn string, se
 	}
 	q += " ORDER BY m.sort_time " + order + ",m.trace " + order + ",m.id " + order + " LIMIT ?"
 	args = append(args, selection.limit)
-	return s.readSpanRows(ctx, q, args)
+	return s.readSpanRows(ctx, q, args, selection.maxBytes)
 }
 
-func (s *Store) readSpanRows(ctx context.Context, q string, args []any) ([]SpanRow, error) {
+func (s *Store) readSpanRows(ctx context.Context, q string, args []any, maxBytes int) ([]SpanRow, error) {
 	rows, err := s.db.QueryContext(ctx, s.bind(q), args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	out := []SpanRow{}
+	size := 0
 	for rows.Next() {
 		var r SpanRow
 		var raw string
@@ -319,6 +338,10 @@ func (s *Store) readSpanRows(ctx context.Context, q string, args []any) ([]SpanR
 		}
 		r.Data = json.RawMessage(raw)
 		out = append(out, r)
+		size += len(raw)
+		if maxBytes > 0 && len(out) > 1 && size > maxBytes {
+			break
+		}
 	}
 	return out, rows.Err()
 }

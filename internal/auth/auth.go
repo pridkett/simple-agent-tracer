@@ -41,6 +41,7 @@ type OIDCConfig struct {
 	LegacyOwnerSubject                           string
 	QueryOAuth                                   bool
 	QueryOAuthProjects                           string
+	RequireContentScope                          bool
 }
 
 type Access struct {
@@ -63,6 +64,9 @@ func New(ctx context.Context, local bool, raw string, config OIDCConfig) (*Acces
 	}
 	if config.QueryOAuth && config.Issuer == "" {
 		return nil, nil, errors.New("query OAuth requires OIDC configuration")
+	}
+	if config.RequireContentScope && !config.QueryOAuth {
+		return nil, nil, errors.New("requiring the content scope needs query OAuth")
 	}
 	a := &Access{local: local}
 	var credentials []Credential
@@ -112,7 +116,7 @@ func New(ctx context.Context, local bool, raw string, config OIDCConfig) (*Acces
 		}
 		a.origin = redirect.Scheme + "://" + redirect.Host
 		if config.QueryOAuth {
-			a.queryOAuth, err = newQueryOAuth(ctx, provider, config.Issuer, a.origin, config.QueryOAuthProjects)
+			a.queryOAuth, err = newQueryOAuth(ctx, provider, config.Issuer, a.origin, config.QueryOAuthProjects, config.RequireContentScope)
 			if err != nil {
 				return nil, nil, err
 			}
