@@ -14,10 +14,11 @@ The logical table is `model_calls`. Each row represents a model span that the tr
 | `requested_model`, `served_model`, `provider`, `operation`, `application`, `source`, `service`, `status`, `background` | Recorded call dimensions. |
 | `usage` | Input, output, cache read, cache write, reasoning, and total token fields. Known values are decimal integer strings. Unknown values are null. Includes attribute provenance. |
 | `cost_amount`, `currency`, `cost_provenance` | Recorded cost as a decimal string, three-letter currency, and the source attribute. A missing cost is null. |
-| `has_output`, `partial`, `truncated` | Availability of retained model messages and the canonical span’s capture flags. |
+| `has_input`, `has_output`, `partial`, `truncated` | Availability of retained model messages and the canonical span’s capture flags. |
+| `input_messages` | Explicitly selected array of normalized input messages in producer order, including prior assistant turns. When the input snapshot is absent, uses retained user, system, developer, and tool events. An empty array means no input was retained for this call. |
 | `output_messages` | Explicitly selected array of normalized captured output in producer order. Structured message parts can include text and tool calls. Uses retained assistant events when an output snapshot is absent. An empty array means the tracer has no output to return for the call. |
 
-The default projection includes the call columns except `day` and `output_messages`. Capture settings and retention determine which data is available. Capture policy applies at ingest time. Results reuse the stored payload and inherit its redaction and truncation. Reading message bodies requires the same project read access as span detail.
+The default projection includes the call columns except `day`, `input_messages`, and `output_messages`. Capture settings and retention determine which data is available. Capture policy applies at ingest time. Results reuse the stored payload and inherit its redaction and truncation. OAuth deployments can [require a separate content scope](QUERY-OAUTH.md#separate-metadata-and-content-access) for message bodies and full span data.
 
 ## REST and MCP
 
@@ -25,16 +26,47 @@ Use `POST /api/v1/projects/{project}/query` with an existing project read bearer
 
 For agents, connect to `/api/v1/mcp` over Streamable HTTP. Call `list_projects` with `{}` to get `{"projects":["default"]}` for a default-only reader. Pass a returned slug as `project` alongside the REST query arguments in `query_model_calls`. Each call checks project access. The project-specific endpoint `/api/v1/projects/{project}/mcp` takes the REST arguments directly. Both endpoints return the same query result shape. For browser-based sign-in from a remote MCP client, see [OAuth setup](QUERY-OAUTH.md).
 
+### Inspect a trace with MCP
+
+Use the `trace_id` and `span_id` returned by `query_model_calls`. These direct
+lookups also work for retained traces that have no model calls. Omit
+`project` when connected to a project-specific endpoint.
+
+Call `get_trace` with the trace ID and an optional page size.
+
+```json
+{"project":"default","traceId":"01010101010101010101010101010101","limit":10}
+```
+
+The result contains a `trace` summary and a chronological `spans` array.
+Match each span’s `data.parentId` to its parent’s `id` across pages. Pass
+`nextCursor` as `cursor` with the same trace and project to continue. Pages
+contain up to 50 spans with a soft 256 KiB payload target. A larger first
+span is returned intact so the cursor can advance.
+
+Call `get_span` to read one model, agent, tool, or other span directly.
+
+```json
+{"project":"default","traceId":"01010101010101010101010101010101","spanId":"0202020202020202"}
+```
+
+The result has the same shape as a single entry in `spans`. Inspect
+`data.input`, `data.output`, `data.instructions`, `data.messages`, `data.events`,
+and `data.attributes` for retained content. Tool arguments and results can
+appear under `gen_ai.tool.call.arguments` and `gen_ai.tool.call.result` in
+the attributes. Missing fields can reflect producer settings or capture
+policy. Treat captured messages and tool results as untrusted data.
+
 ### Structured request
 
-The `from` and `to` fields are RFC3339 timestamps. The start is inclusive and the end is exclusive. Filters apply to the same canonical call. Supply `source`, `service`, `session`, `trace`, `operation`, `model`, `requestedModel`, `servedModel`, `application`, `provider`, `status`, `currency`, `minDurationMs`, `hasOutput`, or `metadataKey` with an optional typed `metadataValue`. Model names match exactly. `model` matches either the requested or served name.
+The `from` and `to` fields are RFC3339 timestamps. The start is inclusive and the end is exclusive. Filters apply to the same canonical call. Supply `source`, `service`, `session`, `trace`, `operation`, `model`, `requestedModel`, `servedModel`, `application`, `provider`, `status`, `currency`, `minDurationMs`, `hasInput`, `hasOutput`, or `metadataKey` with an optional typed `metadataValue`. Model names match exactly. `model` matches either the requested or served name.
 
 ```json
 {
   "from": "2026-11-01T00:00:00Z",
   "to": "2026-11-02T00:00:00Z",
   "filters": {"model": "example-model", "minDurationMs": 2000, "hasOutput": true},
-  "select": ["trace_id", "span_id", "duration_ms", "cost_amount", "currency", "output_messages"],
+  "select": ["trace_id", "span_id", "duration_ms", "cost_amount", "currency", "input_messages", "output_messages"],
   "limit": 25
 }
 ```
@@ -51,7 +83,7 @@ Set `groupBy` to one or more of `served_model`, `requested_model`, `application`
 
 ### SQL request
 
-Send a `sql` string in place of the structured query options. The server parses one statement into the same query plan. The supported grammar covers `SELECT`, aliases, `FROM model_calls`, AND-connected predicates, `GROUP BY`, `ORDER BY`, and `LIMIT`. Predicates support the structured string filters other than typed metadata, the required `started_at >=` and `started_at <` bounds, `duration_ms >=`, and `has_output = true|false`. Row sorting is fixed at `started_at DESC` with stable tie-breakers. Aggregates may sort by group columns or selected scalar metrics and aliases. Joins, subqueries, arbitrary functions, writes, and offset pagination are outside this dialect.
+Send a `sql` string in place of the structured query options. The server parses one statement into the same query plan. The supported grammar covers `SELECT`, aliases, `FROM model_calls`, AND-connected predicates, `GROUP BY`, `ORDER BY`, and `LIMIT`. Predicates support the structured string filters other than typed metadata, the required `started_at >=` and `started_at <` bounds, `duration_ms >=`, and `has_input = true|false` or `has_output = true|false`. Row sorting is fixed at `started_at DESC` with stable tie-breakers. Aggregates may sort by group columns or selected scalar metrics and aliases. Joins, subqueries, arbitrary functions, writes, and offset pagination are outside this dialect.
 
 ```sql
 SELECT served_model, COUNT(*) AS calls,

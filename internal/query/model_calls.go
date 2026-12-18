@@ -30,12 +30,20 @@ const (
 
 var ErrQueryBudget = errors.New("query exceeds its scan or group budget; narrow the filters or time window")
 
+// ModelAccess comes from the authenticated request, never the query body.
+type ModelAccess struct {
+	ProjectID string
+	Content   bool
+}
+
+var ErrContentAccess = errors.New("captured content access required")
+
 type ModelQuery struct {
 	SQL     string       `json:"sql,omitempty" jsonschema:"Read-only SELECT over model_calls. Supply either sql or from/to and structured options."`
 	From    string       `json:"from,omitempty" jsonschema:"Inclusive RFC3339 model call start time."`
 	To      string       `json:"to,omitempty" jsonschema:"Exclusive RFC3339 model call start time, at most 90 days after from."`
 	Filters ModelFilters `json:"filters,omitempty"`
-	Select  []string     `json:"select,omitempty" jsonschema:"Columns to return. Select output_messages explicitly to include captured model responses."`
+	Select  []string     `json:"select,omitempty" jsonschema:"Columns to return. Select input_messages and output_messages explicitly for captured prompts and responses."`
 	GroupBy []string     `json:"groupBy,omitempty" jsonschema:"Aggregate by served_model, requested_model, application, provider, status, currency, or day."`
 	Limit   *int         `json:"limit,omitempty"`
 	Cursor  string       `json:"cursor,omitempty" jsonschema:"Opaque nextCursor from the same query."`
@@ -55,6 +63,7 @@ type ModelFilters struct {
 	Status         string          `json:"status,omitempty"`
 	Currency       string          `json:"currency,omitempty"`
 	MinDurationMs  *float64        `json:"minDurationMs,omitempty"`
+	HasInput       *bool           `json:"hasInput,omitempty"`
 	HasOutput      *bool           `json:"hasOutput,omitempty"`
 	MetadataKey    string          `json:"metadataKey,omitempty"`
 	MetadataValue  json.RawMessage `json:"metadataValue,omitempty" jsonschema:"Typed JSON value to match on metadataKey."`
@@ -72,7 +81,7 @@ type ModelResult struct {
 var defaultModelColumns = []string{
 	"trace_id", "span_id", "session_id", "turn_id", "started_at", "duration_ms", "time_to_first_chunk_ms",
 	"requested_model", "served_model", "provider", "operation", "application", "source", "service", "status",
-	"background", "proxy_request_id", "usage", "cost_amount", "currency", "cost_provenance", "has_output", "partial", "truncated",
+	"background", "proxy_request_id", "usage", "cost_amount", "currency", "cost_provenance", "has_input", "has_output", "partial", "truncated",
 }
 
 var groupColumns = []string{"served_model", "requested_model", "application", "provider", "status", "currency", "day"}
@@ -94,7 +103,7 @@ func invalidQuery(message string) error {
 	return fmt.Errorf("%w: %s", storage.ErrInvalid, message)
 }
 
-func (q ModelQuery) prepare(project string, maxPage int) (modelPlan, error) {
+func (q ModelQuery) prepare(access ModelAccess, maxPage int) (modelPlan, error) {
 	p := modelPlan{request: q}
 	if q.SQL != "" {
 		if q.From != "" || q.To != "" || len(q.Select) != 0 || len(q.GroupBy) != 0 || !emptyFilters(q.Filters) {
@@ -167,7 +176,11 @@ func (q ModelQuery) prepare(project string, maxPage int) (modelPlan, error) {
 	}
 	seen := map[string]bool{}
 	for i, column := range p.columns {
-		allowed := slices.Contains(defaultModelColumns, column) || column == "day" || column == "output_messages"
+		content := column == "input_messages" || column == "output_messages"
+		if content && !access.Content {
+			return p, ErrContentAccess
+		}
+		allowed := slices.Contains(defaultModelColumns, column) || column == "day" || content
 		if p.aggregate {
 			allowed = groups[column] || slices.Contains(aggregateColumns, column) || column == "cost_total" && (groups["currency"] || f.Currency != "")
 		}
@@ -188,7 +201,7 @@ func (q ModelQuery) prepare(project string, maxPage int) (modelPlan, error) {
 	if err != nil {
 		return p, invalidQuery("invalid filters")
 	}
-	sum := sha256.Sum256(append([]byte(project+"\x00"), raw...))
+	sum := sha256.Sum256(append([]byte(access.ProjectID+"\x00"), raw...))
 	p.fingerprint = hex.EncodeToString(sum[:16])
 	if p.request.Cursor != "" {
 		p.after, err = p.decodeCursor(p.request.Cursor)
@@ -203,7 +216,7 @@ func emptyFilters(f ModelFilters) bool {
 	return f.Source == "" && f.Service == "" && f.Session == "" && f.Trace == "" && f.Model == "" &&
 		f.RequestedModel == "" && f.ServedModel == "" && f.Application == "" && f.Provider == "" &&
 		f.Operation == "" && f.Status == "" && f.Currency == "" && f.MinDurationMs == nil &&
-		f.HasOutput == nil && f.MetadataKey == ""
+		f.HasInput == nil && f.HasOutput == nil && f.MetadataKey == ""
 }
 
 type modelCursor struct {
@@ -245,6 +258,7 @@ type capturedCall struct {
 	Application   string          `json:"application"`
 	ProxyRequest  string          `json:"proxyRequestId"`
 	Usage         semantic.Usage  `json:"usage"`
+	Input         json.RawMessage `json:"input"`
 	Output        json.RawMessage `json:"output"`
 	Messages      json.RawMessage `json:"messages"`
 	Attributes    struct {
@@ -254,32 +268,63 @@ type capturedCall struct {
 	Truncated bool `json:"truncated"`
 }
 
-func (c capturedCall) output() (messages []semantic.Message, err error) {
-	messages = []semantic.Message{}
-	if len(c.Output) != 0 {
-		decoder := json.NewDecoder(bytes.NewReader(c.Output))
-		decoder.UseNumber()
-		if err = decoder.Decode(&messages); err != nil || len(messages) > 0 {
-			return messages, err
-		}
+type callMessages struct {
+	input, output json.RawMessage
+}
+
+// The stored snapshots already contain normalized messages. Preserve their
+// order and numeric precision without decoding large prompts on metadata reads.
+func snapshot(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) || bytes.Equal(raw, []byte("[]")) {
+		return nil
 	}
-	if len(c.Messages) != 0 {
-		var events []semantic.Message
-		decoder := json.NewDecoder(bytes.NewReader(c.Messages))
-		decoder.UseNumber()
-		if err = decoder.Decode(&events); err != nil {
-			return nil, err
-		}
-		for _, message := range events {
-			if message.Role == "assistant" {
-				messages = append(messages, message)
+	return raw
+}
+
+func (c capturedCall) messages(input, output bool) (callMessages, error) {
+	m := callMessages{snapshot(c.Input), snapshot(c.Output)}
+	needInput, needOutput := input && m.input == nil, output && m.output == nil
+	if len(c.Messages) == 0 || !needInput && !needOutput {
+		return m, nil
+	}
+	// Legacy producers sent separate message events instead of snapshots.
+	var events []semantic.Message
+	decoder := json.NewDecoder(bytes.NewReader(c.Messages))
+	decoder.UseNumber()
+	if err := decoder.Decode(&events); err != nil {
+		return m, err
+	}
+	var inputs, outputs []semantic.Message
+	for _, event := range events {
+		switch event.Role {
+		case "assistant":
+			if needOutput {
+				outputs = append(outputs, event)
+			}
+		case "user", "system", "developer", "tool":
+			if needInput {
+				inputs = append(inputs, event)
 			}
 		}
 	}
-	if messages == nil {
-		messages = []semantic.Message{}
+	var err error
+	if len(inputs) > 0 {
+		m.input, err = json.Marshal(inputs)
+		if err != nil {
+			return m, err
+		}
 	}
-	return messages, nil
+	if len(outputs) > 0 {
+		m.output, err = json.Marshal(outputs)
+	}
+	return m, err
+}
+
+func messageArray(raw json.RawMessage) json.RawMessage {
+	if raw == nil {
+		return json.RawMessage("[]")
+	}
+	return raw
 }
 
 func (c capturedCall) duration() *float64 {
@@ -317,7 +362,7 @@ func (c capturedCall) dimensions(row storage.ModelCall) modelRow {
 	}
 }
 
-func (c capturedCall) values(row storage.ModelCall, output []semantic.Message) modelRow {
+func (c capturedCall) values(row storage.ModelCall, messages callMessages) modelRow {
 	fields := c.dimensions(row)
 	fields["trace_id"], fields["span_id"], fields["session_id"], fields["turn_id"] = row.Trace, row.ID, nullable(row.Session), nullable(row.Turn)
 	fields["started_at"] = time.Unix(0, row.Time).UTC().Format(time.RFC3339Nano)
@@ -335,7 +380,8 @@ func (c capturedCall) values(row storage.ModelCall, output []semantic.Message) m
 	usage["provenance"] = c.Usage.Provenance
 	fields["usage"] = usage
 	fields["cost_amount"], fields["cost_provenance"] = nullable(c.Usage.Amount), nullable(c.Usage.Provenance["amount"])
-	fields["output_messages"], fields["has_output"] = output, len(output) > 0
+	fields["input_messages"], fields["has_input"] = messageArray(messages.input), messages.input != nil
+	fields["output_messages"], fields["has_output"] = messageArray(messages.output), messages.output != nil
 	fields["partial"], fields["truncated"] = c.Partial, c.Truncated
 	return fields
 }
@@ -348,8 +394,9 @@ func (p modelPlan) project(fields modelRow) modelRow {
 	return row
 }
 
-func (p modelPlan) scan(ctx context.Context, store *storage.Store, project string, scanned *int, visit func(storage.ModelCall, capturedCall, []semantic.Message) (bool, error)) error {
+func (p modelPlan) scan(ctx context.Context, store *storage.Store, project string, scanned *int, visit func(storage.ModelCall, capturedCall, callMessages) (bool, error)) error {
 	f := p.request.Filters
+	includeInput := f.HasInput != nil || slices.Contains(p.columns, "has_input") || slices.Contains(p.columns, "input_messages")
 	includeOutput := f.HasOutput != nil || slices.Contains(p.columns, "has_output") || slices.Contains(p.columns, "output_messages")
 	return store.ModelCalls(ctx, project, p.filter, f.Application, f.RequestedModel, f.ServedModel, p.after, maxQueryCandidates-*scanned+1,
 		func(row storage.ModelCall) (bool, error) {
@@ -372,38 +419,35 @@ func (p modelPlan) scan(ctx context.Context, store *storage.Store, project strin
 					return true, nil
 				}
 			}
-			var output []semantic.Message
-			if includeOutput {
-				var err error
-				output, err = call.output()
-				if err != nil {
-					return false, err
-				}
+			messages, err := call.messages(includeInput, includeOutput)
+			if err != nil {
+				return false, err
 			}
-			if f.HasOutput != nil && *f.HasOutput != (len(output) > 0) {
+			if f.HasInput != nil && *f.HasInput != (messages.input != nil) ||
+				f.HasOutput != nil && *f.HasOutput != (messages.output != nil) {
 				return true, nil
 			}
 			if err := fillUsage(&call.Usage, json.RawMessage(row.Fallback)); err != nil {
 				return false, err
 			}
-			return visit(row, call, output)
+			return visit(row, call, messages)
 		})
 }
 
-func (q ModelQuery) Run(ctx context.Context, store *storage.Store, project string, maxPage, maxBytes int) (ModelResult, error) {
-	p, err := q.prepare(project, maxPage)
+func (q ModelQuery) Run(ctx context.Context, store *storage.Store, access ModelAccess, maxPage, maxBytes int) (ModelResult, error) {
+	p, err := q.prepare(access, maxPage)
 	if err != nil {
 		return ModelResult{}, err
 	}
 	result := ModelResult{Columns: p.aliases, Rows: []modelRow{}}
 	if p.aggregate {
-		return p.aggregateRows(ctx, store, project, result)
+		return p.aggregateRows(ctx, store, access.ProjectID, result)
 	}
 	if maxBytes == 0 {
 		maxBytes = maxResultBytes
 	}
 	scanned := 0
-	result.Rows, _, result.NextCursor, err = p.readPage(ctx, store, project, p.limit, maxBytes, &scanned)
+	result.Rows, _, result.NextCursor, err = p.readPage(ctx, store, access.ProjectID, p.limit, maxBytes, &scanned)
 	return result, err
 }
 
@@ -412,12 +456,12 @@ func (p modelPlan) readPage(ctx context.Context, store *storage.Store, project s
 	var last storage.Position
 	var next string
 	size := 0
-	err := p.scan(ctx, store, project, scanned, func(row storage.ModelCall, call capturedCall, output []semantic.Message) (bool, error) {
+	err := p.scan(ctx, store, project, scanned, func(row storage.ModelCall, call capturedCall, messages callMessages) (bool, error) {
 		if len(rows) == limit {
 			next = p.cursor(last)
 			return false, nil
 		}
-		item := p.project(call.values(row, output))
+		item := p.project(call.values(row, messages))
 		raw, err := json.Marshal(item)
 		if err != nil {
 			return false, err
@@ -435,8 +479,8 @@ func (p modelPlan) readPage(ctx context.Context, store *storage.Store, project s
 }
 
 // Export releases the database connection between batches before writing to a client.
-func (q ModelQuery) Export(ctx context.Context, store *storage.Store, project string, emit func(any) error) (string, error) {
-	p, err := q.prepare(project, maxExportRows)
+func (q ModelQuery) Export(ctx context.Context, store *storage.Store, access ModelAccess, emit func(any) error) (string, error) {
+	p, err := q.prepare(access, maxExportRows)
 	if err != nil {
 		return "", err
 	}
@@ -445,7 +489,7 @@ func (q ModelQuery) Export(ctx context.Context, store *storage.Store, project st
 	}
 	remaining, scanned := p.limit, 0
 	for {
-		rows, last, next, err := p.readPage(ctx, store, project, min(remaining, 100), maxResultBytes, &scanned)
+		rows, last, next, err := p.readPage(ctx, store, access.ProjectID, min(remaining, 100), maxResultBytes, &scanned)
 		if err != nil {
 			return "", err
 		}
@@ -475,7 +519,7 @@ func (p modelPlan) aggregateRows(ctx context.Context, store *storage.Store, proj
 		groups["[]"] = &modelGroup{fields: modelRow{}, costAndTokens: NewAccumulator()}
 	}
 	scanned := 0
-	err := p.scan(ctx, store, project, &scanned, func(row storage.ModelCall, call capturedCall, _ []semantic.Message) (bool, error) {
+	err := p.scan(ctx, store, project, &scanned, func(row storage.ModelCall, call capturedCall, _ callMessages) (bool, error) {
 		values := []any{}
 		dimensions := call.dimensions(row)
 		for _, column := range p.request.GroupBy {

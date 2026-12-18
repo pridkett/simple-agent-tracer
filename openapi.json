@@ -423,7 +423,7 @@
             "$ref": "#/components/responses/Unauthorized"
           },
           "403": {
-            "description": "OAuth token lacks traces:read for the project.",
+            "description": "OAuth token lacks traces:read or the required traces:read_content scope for selected messages.",
             "content": {
               "application/json": {
                 "schema": {
@@ -509,7 +509,7 @@
             "$ref": "#/components/responses/Unauthorized"
           },
           "403": {
-            "description": "OAuth token lacks traces:read for the project.",
+            "description": "OAuth token lacks traces:read or the required traces:read_content scope for selected messages.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2088,7 +2088,7 @@
               "type": "string"
             },
             "maxItems": 32,
-            "description": "Column names. Select output_messages explicitly for retained output."
+            "description": "Column names. Select input_messages and output_messages explicitly for captured prompts and responses."
           },
           "groupBy": {
             "type": "array",
@@ -2217,6 +2217,9 @@
           "minDurationMs": {
             "type": "number",
             "minimum": 0
+          },
+          "hasInput": {
+            "type": "boolean"
           },
           "hasOutput": {
             "type": "boolean"
@@ -3143,7 +3146,7 @@
         "type": "http",
         "scheme": "bearer",
         "bearerFormat": "JWT",
-        "description": "Optional OAuth access token for the project's canonical MCP URL with traces:read scope."
+        "description": "Optional OAuth access token for the project's canonical MCP URL with traces:read scope. Deployments can also require traces:read_content for captured messages."
       },
       "projectRead": {
         "type": "http",

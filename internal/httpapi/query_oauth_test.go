@@ -48,7 +48,7 @@ func TestQueryOAuth(t *testing.T) {
 	ctx := oidc.ClientContext(t.Context(), idp.Client())
 	config := auth.OIDCConfig{Issuer: idp.URL, Client: "browser-client", Callback: origin + "/auth/callback", QueryOAuth: true}
 	config.QueryOAuthProjects = `{"pocket-id-user":["other","not-created"],"operator":["*"],"both":["default","other"]}`
-	credentials := fmt.Sprintf(`[{"token":%q,"access":"read","project":"default"}]`, readerToken)
+	credentials := fmt.Sprintf(`[{"token":%q,"access":"read","project":"default"},{"token":%q,"access":"ingest","project":"default","source":"agent"}]`, readerToken, agentToken)
 	access, _, err := auth.New(ctx, false, credentials, config)
 	if err != nil {
 		t.Fatal(err)
@@ -224,6 +224,67 @@ func TestQueryOAuth(t *testing.T) {
 				t.Fatalf("unexpected query result: %s, want %s", body, tc.want)
 			}
 		}
+	})
+	t.Run("content grants", func(t *testing.T) {
+		f := fixture{t: t, store: store, handler: handler, service: "fixture"}
+		f.ingest(agentToken, 0, makeSpan(1, 1, 0, "model", time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+			attr("gen_ai.operation.name", "chat"), attr("gen_ai.input.messages", `[{"role":"user","content":"captured prompt"}]`),
+			attr("gen_ai.output.messages", `[{"role":"assistant","content":"captured reply"}]`)))
+		contentQuery := strings.Replace(requestBody, `"from"`, `"select":["input_messages","output_messages"],"from"`, 1)
+		sqlQuery := `{"sql":"SELECT input_messages AS provider FROM model_calls WHERE started_at >= '2026-01-01T00:00:00Z' AND started_at < '2026-01-02T00:00:00Z'"}`
+		const traceArgs = `{"traceId":"01010101010101010101010101010101"}`
+		const spanArgs = `{"traceId":"01010101010101010101010101010101","spanId":"0101010101010101"}`
+		check := func(path, token, name, args, want string) {
+			t.Helper()
+			body := fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":%q,"arguments":%s}}`, name, args)
+			got := request("POST", path, token, body, 200).Body.String()
+			if !strings.Contains(got, want) || want != "captured prompt" && (strings.Contains(got, "captured prompt") || strings.Contains(got, "captured reply")) {
+				t.Fatalf("%s expected %s: %s", name, want, got)
+			}
+		}
+		check(mcpPath, token, "get_span", spanArgs, "captured prompt")
+		strictConfig := config
+		strictConfig.RequireContentScope = true
+		strict, _, err := auth.New(ctx, false, credentials, strictConfig)
+		if err != nil {
+			t.Fatal(err)
+		}
+		handler = httpapi.New(store, strict, nil, nil)
+		meta := readJSON[auth.QueryResourceMetadata](t, request("GET", metadataPath, "", "", 200))
+		if !slices.Equal(meta.ScopesSupported, []string{"traces:read", "traces:read_content"}) {
+			t.Fatal(meta)
+		}
+		if got := request("POST", mcpPath, token, list, 200).Body.String(); strings.Count(got, `"scopes":["traces:read","traces:read_content"]`) != 2 {
+			t.Fatal(got)
+		}
+		const scopes = "traces:read traces:read_content"
+		full := sign("at+jwt", map[string]any{"scope": scopes})
+		request("POST", root+"/query", sign("at+jwt", map[string]any{"scope": "traces:read_content"}), contentQuery, 403)
+		for _, path := range []string{root + "/query", root + "/query/export"} {
+			request("POST", path, token, requestBody, 200)
+			for _, q := range []string{contentQuery, sqlQuery, strings.Replace(contentQuery, `"input_messages",`, "", 1)} {
+				denied := request("POST", path, token, q, 403)
+				if !strings.Contains(denied.Header().Get("WWW-Authenticate"), scopes) || strings.Contains(denied.Body.String(), "captured prompt") {
+					t.Fatal(denied)
+				}
+				request("POST", path, full, q, 200)
+				request("POST", path, readerToken, q, 200)
+			}
+		}
+		shared := func(subject, scope string) string {
+			return sign("at+jwt", map[string]any{"sub": subject, "aud": origin + auth.SharedMCPPath, "scope": scope})
+		}
+		limitedShared, fullShared, other := shared("both", "traces:read"), shared("both", scopes), shared("pocket-id-user", scopes)
+		for _, tc := range []struct{ name, args string }{{"get_trace", traceArgs}, {"get_span", spanArgs}, {"query_model_calls", sqlQuery}} {
+			sharedArgs := strings.Replace(tc.args, "{", `{"project":"default",`, 1)
+			check(mcpPath, token, tc.name, tc.args, auth.QueryContentScope)
+			check(mcpPath, full, tc.name, tc.args, "captured prompt")
+			check(mcpPath, full, tc.name, sharedArgs, "invalid query arguments")
+			check(auth.SharedMCPPath, limitedShared, tc.name, sharedArgs, auth.QueryContentScope)
+			check(auth.SharedMCPPath, fullShared, tc.name, sharedArgs, "captured prompt")
+			check(auth.SharedMCPPath, other, tc.name, sharedArgs, "project unavailable")
+		}
+		check(mcpPath, token, "query_model_calls", requestBody, `"has_input":true`)
 	})
 	config.QueryOAuth = false
 	disabled, _, err := auth.New(ctx, false, credentials, config)

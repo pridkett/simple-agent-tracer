@@ -105,9 +105,10 @@ are also accepted.
 The tracer verifies the JWT signature with the issuer's published keys,
 checks the access-token type, exact issuer, requested resource audience, expiration,
 and subject, then requires `traces:read`. A token can also list the Pocket ID
-issuer as an audience for userinfo. The grant includes captured output
-when requested. Shared-resource tokens authorize MCP queries only for the
-subject's locally granted projects. Project-resource tokens authorize reads
+issuer as an audience for userinfo. By default, this grant includes captured inputs,
+outputs, and full trace and span details when requested. Shared-resource tokens
+authorize MCP queries only for the subject's locally granted projects.
+Project-resource tokens authorize reads
 only for their project. Pocket ID controls which users and clients can obtain
 each grant. Use short token lifetimes if removing a grant needs
 to take effect quickly, since already-issued JWTs are verified locally
@@ -116,3 +117,27 @@ until expiration.
 A missing or invalid token returns HTTP 401 and a `WWW-Authenticate`
 challenge with the discovery URL. A valid token for the requested resource that lacks
 `traces:read` returns HTTP 403 with `insufficient_scope`.
+
+## Separate metadata and content access
+
+With the default settings, upgrading lets existing OAuth readers retrieve
+prompts, system instructions, tool arguments and results, and other retained
+span fields in their permitted projects. Review those grants before upgrading.
+
+For a separate content permission, set `TRACER_QUERY_OAUTH_REQUIRE_CONTENT_SCOPE=true`
+alongside `TRACER_QUERY_OAUTH=true` and restart the tracer. Add the
+`traces:read_content` permission to the relevant API in Pocket ID. Grant it
+only to clients that need content. Have those clients request both scopes
+and sign in again to obtain a new token.
+
+| OAuth scopes in this mode | Access within granted projects |
+| --- | --- |
+| `traces:read` | List projects on the shared endpoint and query model metadata, including `has_input` and `has_output`, timing, usage and cost. |
+| `traces:read` and `traces:read_content` | Also select `input_messages` and `output_messages`, and call `get_trace` and `get_span`. |
+| `traces:read_content` alone | No access. |
+
+The same checks apply to structured and SQL queries and NDJSON exports.
+A content request missing the additional scope returns an MCP tool error
+or HTTP 403 on REST. A static project read token, local access and an
+administrator session retain full read access within their existing projects.
+The setting does not change capture or retention.

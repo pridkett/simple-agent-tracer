@@ -46,6 +46,7 @@ Anyone with access to the same tracer instance can open the link while the data 
 | `TRACER_CREDENTIALS` | JSON array of deployment-managed bearer credentials. Each token needs at least 24 characters. Give each ingest token a project and source. Give each read token a project. OIDC deployments can create ingest keys in the UI without setting this variable. |
 | `TRACER_OIDC_ADMIN_GROUP` | Exact group name from the verified OIDC ID token. Defaults to `admin`, matching the proxy. |
 | `TRACER_QUERY_OAUTH` | Set to `true` to accept OAuth access tokens for MCP and project-bound bulk queries. Requires OIDC configuration. Defaults to `false`. |
+| `TRACER_QUERY_OAUTH_REQUIRE_CONTENT_SCOPE` | Set to `true` to require both `traces:read` and `traces:read_content` for OAuth reads of message bodies, traces, and spans. Requires query OAuth. Defaults to `false`. |
 | `TRACER_QUERY_OAUTH_PROJECTS` | Shared MCP grants keyed by OAuth subject, e.g. `{"user-sub":["default","jimbo"]}`. An unlisted subject sees no projects. Use `["*"]` for all current and future projects. |
 
 For PostgreSQL, give the database role permission to create the schema objects. Startup applies versioned migrations. The tracer uses at most 10 connections per process. Use a TLS DSN such as `sslmode=verify-full` for network deployments. Changing the DSN starts the tracer against the selected database. SQLite files and PostgreSQL databases are independent.
@@ -105,15 +106,22 @@ In Jimbo sessions, the Turns list uses the 1-based integer `jimbo.conversation.t
 
 ## Bulk model-call queries
 
-Query model responses, costs, and timings across a project with
+Query model prompts, responses, costs, and timings across a project with
 `POST /api/v1/projects/{project}/query`. Send structured filters or a read-only
-SQL `SELECT FROM model_calls`. Select `output_messages` to include captured
-model responses. Use `POST /api/v1/projects/{project}/query/export` for NDJSON.
+SQL `SELECT FROM model_calls`. Select `input_messages` and
+`output_messages` explicitly to include captured prompts and replies.
+Use `POST /api/v1/projects/{project}/query/export` for NDJSON.
 
 Connect an agent to `/api/v1/mcp` over Streamable HTTP. Call `list_projects`
 to see the slugs your credential can read, then pass one as `project` to
-`query_model_calls`. Project-specific MCP URLs also accept queries with the
-project selected by the URL. See the [query examples](QUERY-DESIGN.md)
+`query_model_calls`, `get_trace`, or `get_span`. For project-specific MCP URLs,
+omit `project`. Use `get_trace` to follow parent and child spans and `get_span`
+to inspect a single call, including captured system instructions and tool data.
+
+**Upgrading an OAuth deployment** expands what existing `traces:read` clients
+can retrieve within their projects. Enable `TRACER_QUERY_OAUTH_REQUIRE_CONTENT_SCOPE`
+before upgrading if clients should need a separate content grant.
+See the [query examples](QUERY-DESIGN.md)
 and [Pocket ID OAuth setup for Codex, ChatGPT, and Claude Desktop](QUERY-OAUTH.md).
 
 ## Verification

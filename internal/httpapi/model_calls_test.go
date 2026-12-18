@@ -103,8 +103,22 @@ func exerciseModelQuery(t *testing.T, f *fixture) {
 		t.Fatal(err)
 	}
 	f.ingest(otherProjectToken, 0, proxy)
-	noCapture := f.call("POST", "/api/v1/projects/other/query", "", "{"+window+`,"select":["has_output","output_messages"]}`, 200)
-	if !strings.Contains(noCapture.Body.String(), `"has_output":false,"output_messages":[]`) {
+	// Even an oversized first span must advance the cursor. Use the same
+	// trace and span IDs in two projects to check capture isolation.
+	project, err := f.store.Project(t.Context(), "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, nextSpan, err := f.store.TracePage(t.Context(), project.ID, strings.Repeat("01", 16), nil, 50, 1)
+	if err != nil || len(rows) != 1 || nextSpan == nil || nextSpan.ID != strings.Repeat("01", 8) {
+		t.Fatalf("unexpected byte-limited page: %d, %+v, %v", len(rows), nextSpan, err)
+	}
+	rows, nextSpan, err = f.store.TracePage(t.Context(), project.ID, strings.Repeat("01", 16), nextSpan, 50, 256<<10)
+	if err != nil || len(rows) != 2 || nextSpan != nil || rows[0].ID != strings.Repeat("02", 8) {
+		t.Fatalf("unexpected final page: %d, %+v, %v", len(rows), nextSpan, err)
+	}
+	noCapture := f.call("POST", "/api/v1/projects/other/query", "", "{"+window+`,"select":["has_input","input_messages","has_output","output_messages"]}`, 200)
+	if !strings.Contains(noCapture.Body.String(), `"has_input":false,"has_output":false,"input_messages":[],"output_messages":[]`) {
 		t.Fatal(noCapture.Body.String())
 	}
 	f.call("POST", "/api/v1/projects/other/query", readerToken, "{"+window+"}", 404)
@@ -114,7 +128,7 @@ func exerciseModelQuery(t *testing.T, f *fixture) {
 		return f.call("POST", path, readerToken, body, status)
 	}
 	defaults := post("{"+window+"}", 200).Body.String()
-	if strings.Contains(defaults, "model output") || strings.Contains(defaults, "output_messages") || strings.Contains(defaults, "private") {
+	if strings.Contains(defaults, "model output") || strings.Contains(defaults, "input_messages") || strings.Contains(defaults, "output_messages") || strings.Contains(defaults, "private") {
 		t.Fatal(defaults)
 	}
 	body := "{" + window + `,"limit":1,"select":["trace_id","output_messages"]`
@@ -135,6 +149,15 @@ func exerciseModelQuery(t *testing.T, f *fixture) {
 	if raw, _ := json.Marshal(results); strings.Contains(string(raw), "private") || !strings.Contains(string(raw), "legacy answer") ||
 		!strings.Contains(string(raw), "model output") || !strings.Contains(string(raw), "tool_call") {
 		t.Fatalf("wrong captured output: %s", raw)
+	}
+	inputs := post("{"+window+`,"select":["input_messages"],"filters":{"hasInput":true}}`, 200).Body.String()
+	if !strings.Contains(inputs, "private input") || !strings.Contains(inputs, "private event") || strings.Contains(inputs, "answer") || strings.Contains(inputs, "model output") || strings.Contains(inputs, `"input_messages":[]`) {
+		t.Fatalf("wrong captured input: %s", inputs)
+	}
+	sqlInputs := "SELECT input_messages AS prompt FROM model_calls" + sqlWindow + " AND has_input = true AND has_output = true"
+	exportInputs := f.call("POST", path+"/export", readerToken, `{"sql":`+jsonString(sqlInputs)+"}", 200).Body.String()
+	if strings.Count(exportInputs, `"prompt":[`) != 2 || !strings.Contains(exportInputs, "private input") || !strings.Contains(exportInputs, "private event") {
+		t.Fatalf("wrong exported input: %s", exportInputs)
 	}
 	first := readJSON[modelResult](t, post(body+"}", 200))
 	post("{"+window+`,"select":["trace_id"],"cursor":`+jsonString(first.NextCursor)+"}", 400)
@@ -237,8 +260,16 @@ func (authenticatedMCPTransport) RoundTrip(r *http.Request) (*http.Response, err
 
 func TestModelQueryMCP(t *testing.T) {
 	f := newFixture(t, filepath.Join(t.TempDir(), "tracer.db"))
-	f.ingest(proxyToken, 0, makeSpan(1, 1, 0, "model", time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
-		attr("gen_ai.operation.name", "chat"), number("rank", 9007199254740993)))
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	model := makeSpan(1, 1, 0, "model", now,
+		attr("gen_ai.operation.name", "chat"), number("rank", 9007199254740993),
+		attr("gen_ai.input.messages", `[{"role":"assistant","content":"prior reply"},{"role":"user","content":"new question"}]`),
+		attr("gen_ai.system_instructions", `[{"type":"text","content":"system prompt"}]`),
+		attr("gen_ai.output.messages", `[{"role":"assistant","content":"new answer"}]`))
+	tool := makeSpan(1, 2, 1, "tool", now, attr("gen_ai.operation.name", "execute_tool"),
+		attr("gen_ai.tool.call.arguments", "tool input"), attr("gen_ai.tool.call.result", "tool output"))
+	tool.Events = []*trace.Span_Event{{Name: "tool.started"}}
+	f.ingest(proxyToken, 0, model, tool)
 	if _, err := f.store.CreateProject(t.Context(), "other", 30, true); err != nil {
 		t.Fatal(err)
 	}
@@ -282,9 +313,9 @@ func TestModelQueryMCP(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			wantTools := []string{"query_model_calls"}
+			wantTools := []string{"get_span", "get_trace", "query_model_calls"}
 			if path == auth.SharedMCPPath {
-				wantTools = []string{"list_projects", "query_model_calls"}
+				wantTools = []string{"get_span", "get_trace", "list_projects", "query_model_calls"}
 			}
 			if len(tools.Tools) != len(wantTools) {
 				t.Fatalf("unexpected tool discovery: %+v", tools)
@@ -295,7 +326,7 @@ func TestModelQueryMCP(t *testing.T) {
 				}
 			}
 			input := map[string]any{
-				"from": "2026-01-01T00:00:00Z", "to": "2026-01-02T00:00:00Z", "select": []string{"trace_id"},
+				"from": "2026-01-01T00:00:00Z", "to": "2026-01-02T00:00:00Z", "select": []string{"trace_id", "input_messages", "output_messages"},
 				"filters": map[string]any{"metadataKey": "rank", "metadataValue": int64(9007199254740993)},
 			}
 			if path == auth.SharedMCPPath {
@@ -310,6 +341,49 @@ func TestModelQueryMCP(t *testing.T) {
 			if err != nil || !strings.Contains(string(raw), strings.Repeat("01", 16)) {
 				t.Fatalf("unexpected structured result: %s, %v", raw, err)
 			}
+			for _, want := range []string{"prior reply", "new question", "new answer"} {
+				if !strings.Contains(string(raw), want) || strings.Contains(string(raw), "system prompt") {
+					t.Fatalf("wrong message projection: %s", raw)
+				}
+			}
+			call := func(name string, args map[string]any, wantError bool) string {
+				t.Helper()
+				if path == auth.SharedMCPPath {
+					args["project"] = "default"
+				}
+				res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
+				if err != nil || res.IsError != wantError {
+					t.Fatalf("%s: %+v, %v", name, res, err)
+				}
+				return res.Content[0].(*mcp.TextContent).Text
+			}
+			traceID, modelID, toolID := strings.Repeat("01", 16), strings.Repeat("01", 8), strings.Repeat("02", 8)
+			traceArgs := map[string]any{"traceId": traceID, "limit": 1}
+			first := call("get_trace", traceArgs, false)
+			var page struct {
+				NextCursor string
+				Trace      entityJSON
+				Spans      []struct{ ID string }
+			}
+			if err := json.Unmarshal([]byte(first), &page); err != nil || page.Trace.Spans != 2 || len(page.Spans) != 1 || page.Spans[0].ID != modelID || page.NextCursor == "" || !strings.Contains(first, "system prompt") {
+				t.Fatalf("unexpected first trace page: %s", first)
+			}
+			traceArgs["cursor"] = page.NextCursor
+			last := call("get_trace", traceArgs, false)
+			if strings.Contains(last, "nextCursor") || !strings.Contains(last, `"parentId":"`+modelID+`"`) || !strings.Contains(last, toolID) {
+				t.Fatalf("unexpected second trace page: %s", last)
+			}
+			detail := call("get_span", map[string]any{"traceId": traceID, "spanId": toolID}, false)
+			for _, want := range []string{"tool input", "tool output", "tool.started", "9007199254740993"} {
+				if !strings.Contains(detail, want) {
+					t.Fatalf("missing %s: %s", want, detail)
+				}
+			}
+			call("get_trace", map[string]any{"traceId": traceID, "limit": 51}, true)
+			call("get_trace", map[string]any{"traceId": traceID, "cursor": "bad"}, true)
+			call("get_trace", map[string]any{"traceId": strings.Repeat("02", 16), "cursor": page.NextCursor}, true)
+			call("get_span", map[string]any{"traceId": traceID}, true)
+			call("get_span", map[string]any{"traceId": traceID, "spanId": strings.Repeat("03", 8)}, true)
 			input["limit"] = 51
 			result, err = session.CallTool(ctx, &mcp.CallToolParams{Name: "query_model_calls", Arguments: input})
 			if err != nil || !result.IsError {
